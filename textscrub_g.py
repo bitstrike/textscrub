@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Filename: textscrub_g.py
 # -*- coding: utf-8 -*-
 
 # TextScrub - A simple GTK text editor for Linux
@@ -12,6 +13,183 @@ from gi.repository import Gtk, Gdk, GLib, Pango, GtkSource
 import json
 import os
 import re
+from dataclasses import dataclass
+
+# Comment style names shown in the Strip Comments dialog
+STYLE_BASH = "Bash (#)"
+STYLE_JAVASCRIPT = "JavaScript (// and /* */)"
+STYLE_C = "C / C++ (// and /* */)"
+STYLE_PYTHON = "Python (#)"
+
+# Placeholder left in the text where a comment was removed (NUL cannot occur in a GTK buffer)
+COMMENT_MARKER = "\x00"
+SHEBANG_PREFIX = "#!"
+NEWLINE = "\n"
+BACKSLASH = "\\"
+TRIPLE = 3
+# Bash treats # as a comment only at line start or after one of these characters or whitespace
+BASH_COMMENT_PREFIX_CHARS = ";&|()"
+# A / after one of these characters (or at the start) begins a JavaScript regex literal
+JS_REGEX_PREFIX_CHARS = "(,=:[!&|?{;+-*%<>~^"
+JS_REGEX_KEYWORD = "return"
+REGEX_CLASS_OPEN = "["
+REGEX_CLASS_CLOSE = "]"
+OPERAND_MARKER = "x"
+BLANK_LINE_RUN_LIMIT = 1
+
+
+@dataclass(frozen=True)
+class CommentSyntax:
+    """Describes how comments and strings are written in a language."""
+    line: str
+    block: tuple = None
+    quotes: str = "'\""
+    multiline_quotes: str = ""
+    triple_quotes: bool = False
+    bash_rules: bool = False
+    js_regex: bool = False
+    keep_shebang: bool = False
+
+
+COMMENT_SYNTAXES = {
+    STYLE_BASH: CommentSyntax(line="#", multiline_quotes="'\"", bash_rules=True, keep_shebang=True),
+    STYLE_JAVASCRIPT: CommentSyntax(line="//", block=("/*", "*/"), quotes="'\"`",
+                                    multiline_quotes="`", js_regex=True),
+    STYLE_C: CommentSyntax(line="//", block=("/*", "*/")),
+    STYLE_PYTHON: CommentSyntax(line="#", triple_quotes=True, keep_shebang=True),
+}
+
+
+def _string_end(text, start, syntax):
+    """Return the index just past the string literal that begins at text[start]."""
+    quote = text[start]
+    triple = syntax.triple_quotes and text.startswith(quote * TRIPLE, start)
+    delim = quote * TRIPLE if triple else quote
+    spans_lines = triple or quote in syntax.multiline_quotes
+    i = start + len(delim)
+    size = len(text)
+    while i < size:
+        if text[i] == BACKSLASH:
+            i += 2
+        elif text.startswith(delim, i):
+            return i + len(delim)
+        elif text[i] == NEWLINE and not spans_lines:
+            return i
+        else:
+            i += 1
+    return size
+
+
+def _regex_end(text, start):
+    """Return the index just past the JavaScript regex literal that begins at text[start]."""
+    i = start + 1
+    size = len(text)
+    in_class = False
+    while i < size and text[i] != NEWLINE:
+        char = text[i]
+        if char == BACKSLASH:
+            i += 2
+            continue
+        if char == REGEX_CLASS_OPEN:
+            in_class = True
+        elif char == REGEX_CLASS_CLOSE:
+            in_class = False
+        elif char == "/" and not in_class:
+            return i + 1
+        i += 1
+    return min(i, size)
+
+
+def _tidy_removed_comments(text):
+    """Clean up whitespace around COMMENT_MARKER, drop emptied lines, collapse blank runs."""
+    lines = []
+    for line in text.split(NEWLINE):
+        if COMMENT_MARKER not in line:
+            lines.append(line)
+            continue
+        parts = line.split(COMMENT_MARKER)
+        result = parts[0]
+        for part in parts[1:]:
+            if not result.strip():
+                result += part.lstrip()
+            elif not part.strip():
+                result = result.rstrip()
+            else:
+                result = result.rstrip() + " " + part.lstrip()
+        if result.strip():
+            lines.append(result.rstrip())
+
+    tidy = []
+    blank_run = 0
+    for line in lines:
+        blank_run = 0 if line.strip() else blank_run + 1
+        if blank_run > BLANK_LINE_RUN_LIMIT or (blank_run and not tidy):
+            continue
+        tidy.append(line)
+    return NEWLINE.join(tidy)
+
+
+def strip_comments(text, style):
+    """Remove all comments of the given style from text.
+
+    Comment markers inside string literals are left alone. Whitespace left behind
+    by removed comments is removed, and lines that held only a comment are dropped.
+    Shebang lines (Bash, Python) and docstrings (Python) are kept.
+    """
+    syntax = COMMENT_SYNTAXES[style]
+    out = []
+    last_significant = None
+    i = 0
+    size = len(text)
+    while i < size:
+        char = text[i]
+        if syntax.keep_shebang and i == 0 and text.startswith(SHEBANG_PREFIX):
+            end = text.find(NEWLINE)
+            end = size if end == -1 else end
+            out.append(text[:end])
+            i = end
+            continue
+        if char == BACKSLASH:
+            out.append(text[i:i + 2])
+            last_significant = OPERAND_MARKER
+            i += 2
+            continue
+        if syntax.block and text.startswith(syntax.block[0], i):
+            end = text.find(syntax.block[1], i + len(syntax.block[0]))
+            i = size if end == -1 else end + len(syntax.block[1])
+            out.append(COMMENT_MARKER)
+            continue
+        if text.startswith(syntax.line, i):
+            valid = True
+            if syntax.bash_rules and i > 0:
+                prev = text[i - 1]
+                valid = prev.isspace() or prev in BASH_COMMENT_PREFIX_CHARS
+            if valid:
+                end = text.find(NEWLINE, i)
+                i = size if end == -1 else end
+                out.append(COMMENT_MARKER)
+                continue
+        if char in syntax.quotes:
+            end = _string_end(text, i, syntax)
+            out.append(text[i:end])
+            last_significant = OPERAND_MARKER
+            i = end
+            continue
+        if syntax.js_regex and char == "/":
+            before = text[:i].rstrip()
+            if (last_significant is None or last_significant in JS_REGEX_PREFIX_CHARS
+                    or before.endswith(JS_REGEX_KEYWORD)):
+                end = _regex_end(text, i)
+                out.append(text[i:end])
+                last_significant = OPERAND_MARKER
+                i = end
+                continue
+        out.append(char)
+        if not char.isspace():
+            last_significant = char
+        i += 1
+
+    return _tidy_removed_comments("".join(out))
 
 class EditorConfig:
     """Configuration settings for the editor."""
@@ -374,14 +552,14 @@ class BulkReplaceDialog(Gtk.Dialog):
                 replacement_count += len(matches)
 
                 # Replace in content
-                content = pattern.sub(value, content)
+                content = pattern.sub(lambda m: value, content)
         else:
             # Reverse replacement (values back to keys)
             for key, value in self.replace_dict.items():
                 pattern = re.compile(re.escape(value), re.IGNORECASE)
                 matches = list(pattern.finditer(content))
                 replacement_count += len(matches)
-                content = pattern.sub(key, content)
+                content = pattern.sub(lambda m: key, content)
 
         # Set the modified text
         self.text_buffer.set_text(content)
@@ -421,11 +599,13 @@ class SearchDialog(Gtk.Dialog):
         self.parent_window = parent_window
         self.app = app
         self.text_buffer = text_buffer
-        self.search_tag = self.text_buffer.create_tag(
-            "search_highlight",
-            background="lightblue",
-            foreground="black"
-        )
+        self.search_tag = self.text_buffer.get_tag_table().lookup("search_highlight")
+        if not self.search_tag:
+            self.search_tag = self.text_buffer.create_tag(
+                "search_highlight",
+                background="lightblue",
+                foreground="black"
+            )
         self.current_match = 0
         self.matches = []
 
@@ -575,11 +755,40 @@ class SearchDialog(Gtk.Dialog):
 
         self.current_match = (self.current_match - 1) % len(self.matches)
         self._scroll_to_match(self.current_match)
-        app.update_status(f"Match {self.current_match + 1} of {len(self.matches)}")
+        self.app.update_status(f"Match {self.current_match + 1} of {len(self.matches)}")
 
     def _on_close_clicked(self, widget):
         """Close the search dialog."""
         self.response(Gtk.ResponseType.CLOSE)
+
+class StripCommentsDialog(Gtk.Dialog):
+    """Dialog for choosing which comment style to strip."""
+    def __init__(self, parent_window):
+        super().__init__(title="Strip Comments", transient_for=parent_window, modal=True)
+        self.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        self.add_button("Strip", Gtk.ResponseType.OK)
+        self.set_default_response(Gtk.ResponseType.OK)
+
+        content_area = self.get_content_area()
+        content_area.set_spacing(6)
+        content_area.pack_start(Gtk.Label(label="Comment style to remove:"), False, False, 0)
+
+        self.radio_buttons = {}
+        group_leader = None
+        for style in COMMENT_SYNTAXES:
+            button = Gtk.RadioButton.new_with_label_from_widget(group_leader, style)
+            group_leader = group_leader or button
+            self.radio_buttons[style] = button
+            content_area.pack_start(button, False, False, 0)
+
+        self.show_all()
+
+    def get_style(self):
+        """Return the selected comment style name."""
+        for style, button in self.radio_buttons.items():
+            if button.get_active():
+                return style
+        return None
 
 class TextScrubApp(Gtk.Application):
     """Main application class."""
@@ -646,6 +855,7 @@ class TextScrubApp(Gtk.Application):
         self.text_view = GtkSource.View()
         self.text_buffer = self.text_view.get_buffer()
         self.text_buffer.connect("changed", self._on_text_changed)
+        self.text_view.connect("populate-popup", self._on_populate_popup)
 
         scrolled_window.add(self.text_view)
         vbox.pack_start(scrolled_window, True, True, 0)
@@ -811,6 +1021,11 @@ class TextScrubApp(Gtk.Application):
                                              Gdk.ModifierType.CONTROL_MASK, Gtk.AccelFlags.VISIBLE)
         edit_menu.append(execute_replace_item)
 
+        # Strip Comments
+        strip_comments_item = Gtk.MenuItem(label="Strip Comments")
+        strip_comments_item.connect("activate", self._on_strip_comments_clicked)
+        edit_menu.append(strip_comments_item)
+
         #bulk_replace_item.add_accelerator("activate", self.accel_group, ord('R'), Gdk.ModifierType.CONTROL_MASK, Gtk.AccelFlags.VISIBLE)
 
         # Separator
@@ -818,7 +1033,7 @@ class TextScrubApp(Gtk.Application):
 
         # Word Wrap
         word_wrap_item = Gtk.CheckMenuItem(label="Word Wrap")
-        word_wrap_item.set_active(True)  # Enable by default
+        word_wrap_item.set_active(self.config.config.get("word_wrap", True))
         word_wrap_item.connect("toggled", self._on_word_wrap_toggled)
         edit_menu.append(word_wrap_item)
 
@@ -1011,6 +1226,39 @@ class TextScrubApp(Gtk.Application):
         else:
             self.update_status("No replacements defined. Set up replacements first.")
             
+    def _on_populate_popup(self, text_view, popup):
+        """Add Strip Comments to the text view right-click menu."""
+        if not isinstance(popup, Gtk.Menu):
+            return
+        popup.append(Gtk.SeparatorMenuItem())
+        strip_item = Gtk.MenuItem(label="Strip Comments")
+        strip_item.connect("activate", self._on_strip_comments_clicked)
+        popup.append(strip_item)
+        popup.show_all()
+
+    def _on_strip_comments_clicked(self, widget):
+        """Ask for a comment style, then remove those comments from the whole buffer."""
+        dialog = StripCommentsDialog(self.window)
+        response = dialog.run()
+        style = dialog.get_style()
+        dialog.destroy()
+        if response != Gtk.ResponseType.OK or style is None:
+            return
+
+        start_iter = self.text_buffer.get_start_iter()
+        end_iter = self.text_buffer.get_end_iter()
+        content = self.text_buffer.get_text(start_iter, end_iter, True)
+        stripped = strip_comments(content, style)
+
+        if stripped == content:
+            self.update_status("No comments found")
+            return
+
+        self.text_buffer.begin_user_action()
+        self.text_buffer.set_text(stripped)
+        self.text_buffer.end_user_action()
+        self.update_status(f"Stripped comments ({style}): {len(content)} -> {len(stripped)} characters")
+
     def _on_word_wrap_toggled(self, widget):
         """Handle Word Wrap checkbox toggle."""
         wrap_mode = Gtk.WrapMode.WORD if widget.get_active() else Gtk.WrapMode.NONE
@@ -1031,7 +1279,7 @@ class TextScrubApp(Gtk.Application):
     def _load_file(self, file_path):
         """Load a file into the text buffer."""
         try:
-            with open(file_path, 'r') as f:
+            with open(file_path, 'r', encoding='utf-8') as f:
                 content = f.read()
 
             self.text_buffer.set_text(content)
@@ -1056,7 +1304,7 @@ class TextScrubApp(Gtk.Application):
             end_iter = self.text_buffer.get_end_iter()
             content = self.text_buffer.get_text(start_iter, end_iter, True)
 
-            with open(file_path, 'w') as f:
+            with open(file_path, 'w', encoding='utf-8') as f:
                 f.write(content)
 
             self.current_file = file_path
@@ -1114,6 +1362,7 @@ class TextScrubApp(Gtk.Application):
         all_filter.set_name("All files")
         all_filter.add_pattern("*")
         dialog.add_filter(all_filter)
+        dialog.set_filter(all_filter)
 
     def _apply_font(self, font_string):
         """Apply font to text view using proper CSS syntax."""
