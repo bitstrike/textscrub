@@ -6,7 +6,7 @@ TextScrub is a simple text editor designed to aid in redacting text by bulk repl
 
 I lost some percentage of my eyesight while developing this due to the default white background and black text of the widgets so I added some simple coloring that sort of resembles theming. This editor was 99% done with AI (I _am_ writing some of the README) and one of the first projects I used an LLM for.  It's kind of shocking to come back to this a year later and read the notes about Deepseek and Phind and realize how much has changed in the last year with this technology.
 
-Of note, there is a `textscrub.py` and `textscrub_g.py`. The former is the initial beta using `tkinter`. It's a nice simple library but I thought it would be fun to get the prototype working there and then have AI convert the thign to use GTK.  This is where the latter comes in. It's been quite interesting to see where the various AI models get lost. I was surprised to see how well Phind did, and how miserable DeepSeek is at writing code. But the point is, `textscrub_g.py` is the GTK implementation.
+TextScrub is a GTK app. It started life as a quick `tkinter` prototype, and then I had AI convert the thing to GTK. It's been quite interesting to see where the various AI models get lost. I was surprised to see how well Phind did, and how miserable DeepSeek is at writing code (noted in 2025. things have changed since).
 
 ## Features
 - **Bulk Replace**: Replace multiple keywords with corresponding values throughout the document.
@@ -50,9 +50,8 @@ Of note, there is a `textscrub.py` and `textscrub_g.py`. The former is the initi
    ```
 4. Run the application:
    ```bash
-   ./textscrub_g.py
+   ./textscrub.py
    ```
-   (`./textscrub.py` is the older Tkinter version.)
 
 ## Usage
 1. **Launch the Application**: Run the script to start the editor.

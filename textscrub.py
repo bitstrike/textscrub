@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Filename: textscrub_g.py
+# Filename: textscrub.py
 # -*- coding: utf-8 -*-
 
 # TextScrub - A simple GTK text editor for Linux

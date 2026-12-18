@@ -1,4 +1,3 @@
-old.ai-editor/*
 *.txt
 .gitignore.swp
-old/*
+old*
